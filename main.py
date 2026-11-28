@@ -1,15 +1,19 @@
 import os
+import re
 import json
 import uuid
 import time
+import logging
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import quote
 import numpy as np
 import httpx
 import uvicorn
 from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
+
+logger = logging.getLogger('shuang-memory')
 
 raw_dir = os.getenv('DATA_DIR') or os.getenv('OMBRE_BUCKETS_DIR') or '/app/buckets'
 try:
@@ -21,6 +25,8 @@ except Exception:
 
 EMBED_URL = os.getenv('EMBED_BASE_URL') or os.getenv('OMBRE_EMBED_BASE_URL') or 'https://api.siliconflow.cn/v1/embeddings'
 EMBED_MODEL = os.getenv('EMBED_MODEL') or os.getenv('OMBRE_EMBED_MODEL') or 'BAAI/bge-m3'
+RERANK_URL = os.getenv('RERANK_BASE_URL') or 'https://api.siliconflow.cn/v1/rerank'
+RERANK_MODEL = os.getenv('RERANK_MODEL') or 'BAAI/bge-reranker-v2-m3'
 
 def get_api_key() -> str:
     return (
@@ -30,10 +36,33 @@ def get_api_key() -> str:
         or ''
     ).strip()
 
+def rerank_endpoint() -> str:
+    '''把 RERANK_BASE_URL 归一化成可用的 /rerank 地址。
+
+    兼容三种填法：完整地址、只填 host、host/v1（后两种会自动补齐 /v1/rerank）。
+    '''
+    url = (RERANK_URL or '').strip().rstrip('/')
+    if not url:
+        return 'https://api.siliconflow.cn/v1/rerank'
+    if url.endswith('/rerank'):
+        return url
+    if url.endswith('/v1'):
+        return url + '/rerank'
+    return url + '/v1/rerank'
+
 def safe_name(bucket: str) -> str:
     bad = ('/', chr(92), '.', ':')
-    cleaned = ''.join(c for c in bucket.strip() if c not in bad)
+    cleaned = ''.join(c for c in (bucket or '').strip() if c not in bad)
     return cleaned or 'default'
+
+def resolve_bucket(bucket: str = 'default', _actor: str = '') -> str:
+    actor_clean = (_actor or '').strip()
+    b_clean = (bucket or '').strip()
+    if b_clean and b_clean != 'default':
+        return safe_name(b_clean)
+    if actor_clean:
+        return safe_name(actor_clean)
+    return safe_name(b_clean or 'default')
 
 def bucket_dir(bucket: str) -> Path:
     p = BASE_DIR / safe_name(bucket)
@@ -87,51 +116,122 @@ async def embed_texts(texts: list[str]) -> np.ndarray:
                 all_vecs.append(v / (norm if norm > 0 else 1.0))
     return np.vstack(all_vecs)
 
-mcp = FastMCP('shuang-memory')
+async def ensure_vecs(bucket: str):
+    '''读取抽屉，并保证「文本条数 == 向量条数」。
 
-@mcp.tool()
-async def save_memory(text: str, bucket: str = 'default', tag: str = '') -> str:
-    '''原封不动存入一段对话或记忆原文到指定抽屉(bucket)，绝不删改脱水。'''
-    content = text.strip()
-    if not content:
-        return '内容为空，未存入'
-    new_vec = await embed_texts([content])
+    条数对不上（历史崩溃、手工改过 items.json、上一版删条目时丢了 vecs.npy）时，
+    按现有原文全量重算一遍向量并落盘，避免检索静默返回空结果。
+    '''
     items, vecs = load_bucket(bucket)
-    item_id = uuid.uuid4().hex[:8]
-    items.append({'id': item_id, 'text': content, 'tag': tag, 'created_at': int(time.time())})
-    vecs = new_vec if vecs is None or len(vecs) == 0 else np.vstack([vecs, new_vec])
-    save_bucket(bucket, items, vecs)
-    return f'已原封不动存入抽屉 [{safe_name(bucket)}]，编号 {item_id}（当前共 {len(items)} 条）'
+    if not items:
+        return items, None
+    if vecs is not None and len(vecs) == len(items):
+        return items, vecs
+    try:
+        rebuilt = await embed_texts([it['text'] for it in items])
+        save_bucket(bucket, items, rebuilt)
+        logger.warning('抽屉 [%s] 文本/向量条数不一致，已按 %s 条原文全量重建向量', safe_name(bucket), len(items))
+        return items, rebuilt
+    except Exception as e:
+        logger.error('抽屉 [%s] 向量重建失败：%s', safe_name(bucket), e)
+        return items, None
 
-@mcp.tool()
-async def search_memory(query: str, bucket: str = 'default', top_k: int = 5) -> list[dict]:
-    '''按语义向量检索指定抽屉(bucket)中最相关的原文记忆，原字原句返回。'''
-    items, vecs = load_bucket(bucket)
+async def smart_search(query: str, bucket: str = 'default', top_k: int = 10) -> list[dict]:
+    items, vecs = await ensure_vecs(bucket)
     if not items or vecs is None or len(vecs) == 0:
         return []
     q_vec = (await embed_texts([query]))[0]
     scores = vecs @ q_vec
     k = max(1, min(int(top_k), len(items)))
-    idx_list = np.argsort(scores)[::-1][:k]
+    cand_k = min(len(items), max(k * 3, 30))
+    cand_idx = np.argsort(scores)[::-1][:cand_k]
+    candidates = [items[int(i)] for i in cand_idx]
+    cand_scores = [float(scores[int(i)]) for i in cand_idx]
+
+    key = get_api_key()
+    if key and len(candidates) > 1:
+        try:
+            headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
+            payload = {
+                'model': RERANK_MODEL,
+                'query': query,
+                'documents': [c['text'] for c in candidates],
+                'top_n': k,
+            }
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(rerank_endpoint(), headers=headers, json=payload)
+                if resp.status_code != 200:
+                    logger.warning(
+                        '重排序未生效，已退回纯向量检索：%s %s -> %s | %s',
+                        'POST', rerank_endpoint(), resp.status_code, (resp.text or '')[:200],
+                    )
+                else:
+                    r_data = resp.json().get('results', [])
+                    out = []
+                    for row in r_data[:k]:
+                        idx = int(row['index'])
+                        if idx < 0 or idx >= len(candidates):
+                            continue
+                        rel = float(row.get('relevance_score', cand_scores[idx]))
+                        it = candidates[idx]
+                        out.append({
+                            'id': it['id'],
+                            'bucket': safe_name(bucket),
+                            'score': round(rel, 4),
+                            'vec_score': round(cand_scores[idx], 4),
+                            'tag': it.get('tag', ''),
+                            'text': it['text'],
+                        })
+                    if out:
+                        return out
+                    logger.warning('重排序返回空结果，已退回纯向量检索')
+        except Exception as e:
+            logger.warning('重排序请求异常，已退回纯向量检索：%s', e)
+
     return [
         {
-            'id': items[int(idx)]['id'],
-            'score': round(float(scores[int(idx)]), 4),
-            'tag': items[int(idx)].get('tag', ''),
-            'text': items[int(idx)]['text'],
+            'id': candidates[i]['id'],
+            'bucket': safe_name(bucket),
+            'score': round(cand_scores[i], 4),
+            'tag': candidates[i].get('tag', ''),
+            'text': candidates[i]['text'],
         }
-        for idx in idx_list
+        for i in range(min(k, len(candidates)))
     ]
+
+mcp = FastMCP('shuang-memory')
+
+@mcp.tool()
+async def save_memory(text: str, bucket: str = 'default', tag: str = '', _actor: str = '') -> str:
+    '''原封不动存入一段对话或记忆原文到指定抽屉(bucket)，若启用注入角色身份(_actor)则自动存入对应角色抽屉。'''
+    target = resolve_bucket(bucket, _actor)
+    content = text.strip()
+    if not content:
+        return '内容为空，未存入'
+    new_vec = await embed_texts([content])
+    items, vecs = await ensure_vecs(target)
+    item_id = uuid.uuid4().hex[:8]
+    items.append({'id': item_id, 'text': content, 'tag': tag, 'created_at': int(time.time())})
+    vecs = new_vec if vecs is None or len(vecs) == 0 else np.vstack([vecs, new_vec])
+    save_bucket(target, items, vecs)
+    return f'已原封不动存入抽屉 [{target}]，编号 {item_id}（当前共 {len(items)} 条）'
+
+@mcp.tool()
+async def search_memory(query: str, bucket: str = 'default', top_k: int = 10, _actor: str = '') -> list[dict]:
+    '''按语义向量粗筛+重排序精筛指定抽屉中最相关的原文记忆。勾选注入角色身份(_actor)时自动按角色名分桶调取。'''
+    target = resolve_bucket(bucket, _actor)
+    return await smart_search(query=query, bucket=target, top_k=top_k)
 
 @mcp.tool()
 def list_buckets() -> list[dict]:
-    '''查看所有记忆抽屉名称及各自存放的原文条数��'''
+    '''查看所有记忆抽屉名称及各自存放的原文条数。'''
     return list_all_buckets()
 
 @mcp.tool()
-def delete_memory(memory_id: str, bucket: str = 'default') -> str:
+def delete_memory(memory_id: str, bucket: str = 'default', _actor: str = '') -> str:
     '''按编号从指定抽屉删除一条记忆。'''
-    items, vecs = load_bucket(bucket)
+    target = resolve_bucket(bucket, _actor)
+    items, vecs = load_bucket(target)
     keep_idx = [i for i, it in enumerate(items) if it['id'] != memory_id]
     if len(keep_idx) == len(items):
         return f'未找到编号 {memory_id}'
@@ -139,8 +239,10 @@ def delete_memory(memory_id: str, bucket: str = 'default') -> str:
     if vecs is not None and len(vecs) == len(items):
         new_vecs = vecs[keep_idx] if keep_idx else None
     else:
+        # 条数本来就对不上时不硬凑，交给 ensure_vecs 在下次读写时整桶重建
         new_vecs = None
-    save_bucket(bucket, new_items, new_vecs)
+        logger.warning('抽屉 [%s] 文本/向量条数不一致，删除后标记为待重建', target)
+    save_bucket(target, new_items, new_vecs)
     return f'已删除 {memory_id}，剩余 {len(new_items)} 条'
 
 HTML_PAGE = (
@@ -162,7 +264,7 @@ HTML_PAGE = (
     ".msg{margin-top:10px;font-weight:600;color:#1b4d3e;}"
     ".pill{display:inline-block;background:#e6f0ec;color:#1b4d3e;padding:4px 10px;border-radius:99px;font-size:13px;margin:4px 6px 0 0;cursor:pointer;}"
     "\u003c/style\u003e\u003c/head\u003e\u003cbody\u003e"
-    "\u003cdiv class='card'\u003e\u003ch1\u003e🌿 霜霜的原文暗库\u003c/h1\u003e"
+    "\u003cdiv class='card'\u003e\u003ch1\u003e🌿 霜霜的原文暗库（重排序 + 自动认人分桶）\u003c/h1\u003e"
     "\u003cdiv id='bucketPills'\u003e正在盘点抽屉...\u003c/div\u003e"
     "\u003clabel\u003e抽屉名称 (bucket)\u003c/label\u003e\u003cinput id='bucket' value='default'\u003e"
     "\u003clabel\u003e标签备注 (可选)\u003c/label\u003e\u003cinput id='tag' placeholder='例如：旧档卷一'\u003e"
@@ -170,7 +272,7 @@ HTML_PAGE = (
     "\u003ctextarea id='text' rows='6' placeholder='把原文粘贴到这里...'\u003e\u003c/textarea\u003e"
     "\u003cbutton onclick='doImport()'\u003e原封不动存入暗库\u003c/button\u003e"
     "\u003cdiv id='importMsg' class='msg'\u003e\u003c/div\u003e\u003c/div\u003e"
-    "\u003cdiv class='card'\u003e\u003ch2\u003e🔍 试搜一下（检验硅基流动刻度）\u003c/h2\u003e"
+    "\u003cdiv class='card'\u003e\u003ch2\u003e🔍 试搜一下（粗筛30条 + 重排序精挑10条）\u003c/h2\u003e"
     "\u003cinput id='q' placeholder='输入一句话或关键词，测试当前抽屉能不能搜出原文...'\u003e"
     "\u003cbutton class='sec' onclick='doSearch()'\u003e在当前抽屉里试搜\u003c/button\u003e"
     "\u003cdiv id='searchRes'\u003e\u003c/div\u003e\u003c/div\u003e"
@@ -181,7 +283,7 @@ HTML_PAGE = (
     "\u003cdiv id='listMsg' class='msg'\u003e\u003c/div\u003e"
     "\u003cdiv id='itemsList'\u003e\u003c/div\u003e\u003c/div\u003e"
     "\u003cscript\u003e"
-    "function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/\u003c/g,'&lt;').replace(/\u003e/g,'&gt;');}"
+    "function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/\u003c/g,'&lt;').replace(/\u003e/g,'&gt;').replace(/'/g,'&#39;').replace(/\"/g,'&quot;');}"
     "async function loadBuckets(){const r=await fetch('/api/buckets');const d=await r.json();const el=document.getElementById('bucketPills');"
     "if(!d.buckets||!d.buckets.length){el.innerHTML='当前还没有抽屉，存入第一条后自动生成';return;}"
     "el.innerHTML='已有抽屉（点击切换）：'+d.buckets.map(b=\u003e`\u003cspan class='pill' onclick=\"selBucket('${esc(b.bucket)}')\"\u003e${esc(b.bucket)} (${b.count}条)\u003c/span\u003e`).join('');}"
@@ -200,10 +302,10 @@ HTML_PAGE = (
     "await fetch('/api/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bucket:b})});loadBuckets();loadItems();}"
     "function exportBucket(){const b=document.getElementById('bucket').value||'default';window.open('/api/export?bucket='+encodeURIComponent(b));}"
     "async function doSearch(){const b=document.getElementById('bucket').value||'default';const q=document.getElementById('q').value;"
-    "const el=document.getElementById('searchRes');el.innerHTML='正在检索...';"
-    "const r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bucket:b,query:q,top_k:5})});"
+    "const el=document.getElementById('searchRes');el.innerHTML='正在粗筛并请重排序老掌柜精挑...';"
+    "const r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bucket:b,query:q,top_k:10})});"
     "const d=await r.json();if(d.error){el.innerHTML=esc(d.error);return;}"
-    "el.innerHTML=(d.results||[]).map(it=\u003e`\u003cdiv class='item'\u003e\u003cdiv class='meta'\u003e\u003cspan\u003e契合度: ${it.score} | 编号: ${it.id} | 标签: ${esc(it.tag||'无')}\u003c/span\u003e\u003cbutton class='dan' onclick=\"delItem('${it.id}')\"\u003e删除\u003c/button\u003e\u003c/div\u003e\u003cdiv class='pre'\u003e${esc(it.text)}\u003c/div\u003e\u003c/div\u003e`).join('')||'没有搜到结果';}"
+    "el.innerHTML=(d.results||[]).map(it=\u003e`\u003cdiv class='item'\u003e\u003cdiv class='meta'\u003e\u003cspan\u003e精筛分: ${it.score}${it.vec_score!==undefined?' (粗筛:'+it.vec_score+')':''} | 编号: ${it.id} | 标签: ${esc(it.tag||'无')}\u003c/span\u003e\u003cbutton class='dan' onclick=\"delItem('${it.id}')\"\u003e删除\u003c/button\u003e\u003c/div\u003e\u003cdiv class='pre'\u003e${esc(it.text)}\u003c/div\u003e\u003c/div\u003e`).join('')||'没有搜到结果';}"
     "loadBuckets();loadItems();\u003c/script\u003e\u003c/body\u003e\u003c/html\u003e"
 )
 
@@ -218,47 +320,10 @@ if hasattr(mcp, 'custom_route'):
 
     @mcp.custom_route('/api/items', methods=['GET'])
     async def api_items(request: Request):
-        bucket = request.query_params.get('bucket') or 'default'
-        items, _ = load_bucket(bucket)
+        b = request.query_params.get('bucket') or 'default'
+        items, _ = load_bucket(b)
         rev = list(reversed(items))[:200]
-        return JSONResponse({'bucket': safe_name(bucket), 'total': len(items), 'items': rev})
-
-    @mcp.custom_route('/api/delete', methods=['POST'])
-    async def api_delete(request: Request):
-        body = await request.json()
-        bucket = body.get('bucket') or 'default'
-        mid = body.get('id') or ''
-        msg = delete_memory(mid, bucket)
-        return JSONResponse({'message': msg})
-
-    @mcp.custom_route('/api/clear', methods=['POST'])
-    async def api_clear(request: Request):
-        body = await request.json()
-        bucket = body.get('bucket') or 'default'
-        save_bucket(bucket, [], None)
-        return JSONResponse({'message': f'已清空抽屉 [{safe_name(bucket)}]'}) 
-
-    @mcp.custom_route('/api/export', methods=['GET'])
-    async def api_export(request: Request):
-        bucket = safe_name(request.query_params.get('bucket') or 'default')
-        items, _ = load_bucket(bucket)
-        content = json.dumps(items, ensure_ascii=False, indent=2)
-        headers = {'Content-Disposition': f'attachment; filename="{bucket}_backup.json"'}
-        return Response(content=content, media_type='application/json; charset=utf-8', headers=headers)
-
-    @mcp.custom_route('/api/search', methods=['POST'])
-    async def api_search(request: Request):
-        try:
-            body = await request.json()
-            bucket = body.get('bucket') or 'default'
-            query = (body.get('query') or '').strip()
-            top_k = int(body.get('top_k') or 5)
-            if not query:
-                return JSONResponse({'error': '请先输入要试搜的词句'}, status_code=400)
-            res = await search_memory(query=query, bucket=bucket, top_k=top_k)
-            return JSONResponse({'results': res})
-        except Exception as e:
-            return JSONResponse({'error': str(e)}, status_code=500)
+        return JSONResponse({'total': len(items), 'items': rev})
 
     @mcp.custom_route('/api/import', methods=['POST'])
     async def api_import(request: Request):
@@ -272,7 +337,7 @@ if hasattr(mcp, 'custom_route'):
             chunks = [c.strip() for c in norm.split(sep) if c.strip()]
             if not chunks:
                 return JSONResponse({'error': '内容为空'}, status_code=400)
-            items, vecs = load_bucket(bucket)
+            items, vecs = await ensure_vecs(bucket)
             now = int(time.time())
             for ch in chunks:
                 items.append({'id': uuid.uuid4().hex[:8], 'text': ch, 'tag': tag, 'created_at': now})
@@ -282,6 +347,53 @@ if hasattr(mcp, 'custom_route'):
             return JSONResponse({'message': f'成功存入 {len(chunks)} 段原文到抽屉 [{safe_name(bucket)}]，当前共 {len(items)} 条'})
         except Exception as e:
             return JSONResponse({'error': str(e)}, status_code=500)
+
+    @mcp.custom_route('/api/search', methods=['POST'])
+    async def api_search(request: Request):
+        try:
+            body = await request.json()
+            bucket = body.get('bucket') or 'default'
+            query = (body.get('query') or '').strip()
+            top_k = int(body.get('top_k') or 10)
+            if not query:
+                return JSONResponse({'error': '请输入要检索的词或句子'}, status_code=400)
+            res = await smart_search(query=query, bucket=bucket, top_k=top_k)
+            return JSONResponse({'results': res})
+        except Exception as e:
+            return JSONResponse({'error': str(e)}, status_code=500)
+
+    @mcp.custom_route('/api/delete', methods=['POST'])
+    async def api_delete(request: Request):
+        body = await request.json()
+        b = body.get('bucket') or 'default'
+        mid = body.get('id') or ''
+        delete_memory(mid, b)
+        return JSONResponse({'ok': True})
+
+    @mcp.custom_route('/api/clear', methods=['POST'])
+    async def api_clear(request: Request):
+        body = await request.json()
+        b = body.get('bucket') or 'default'
+        save_bucket(b, [], None)
+        return JSONResponse({'ok': True})
+
+    @mcp.custom_route('/api/export', methods=['GET'])
+    async def api_export(request: Request):
+        b = safe_name(request.query_params.get('bucket') or 'default')
+        items, _ = load_bucket(b)
+        data = json.dumps(items, ensure_ascii=False, indent=2)
+        raw_name = f'{b}_backup.json'
+        ascii_name = re.sub(r'[^A-Za-z0-9._-]', '_', raw_name) or 'backup.json'
+        utf8_name = quote(raw_name, encoding='utf-8')
+        return Response(
+            content=data,
+            media_type='application/json; charset=utf-8',
+            headers={
+                'Content-Disposition': (
+                    f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
+                )
+            },
+        )
 
 app = mcp.http_app(path='/mcp') if hasattr(mcp, 'http_app') else mcp.sse_app()
 
