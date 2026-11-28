@@ -9,7 +9,7 @@ import httpx
 import uvicorn
 from fastmcp import FastMCP
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 raw_dir = os.getenv('DATA_DIR') or os.getenv('OMBRE_BUCKETS_DIR') or '/app/buckets'
 try:
@@ -56,10 +56,21 @@ def save_bucket(bucket: str, items: list, vecs):
     elif (d / 'vecs.npy').exists():
         (d / 'vecs.npy').unlink()
 
+def list_all_buckets() -> list[dict]:
+    result = []
+    for p in sorted(BASE_DIR.iterdir()):
+        if p.is_dir() and (p / 'items.json').exists():
+            try:
+                items = json.loads((p / 'items.json').read_text(encoding='utf-8'))
+                result.append({'bucket': p.name, 'count': len(items)})
+            except Exception:
+                pass
+    return result
+
 async def embed_texts(texts: list[str]) -> np.ndarray:
     key = get_api_key()
     if not key:
-        raise RuntimeError('未找到硅基流动密钥，请在环境变量设置 SILICONFLOW_API_KEY')
+        raise RuntimeError('未找到硅基流动密钥，请在环境变量设置 SILICONFLOW_API_KEY 或 OMBRE_EMBED_API_KEY')
     url = EMBED_URL if EMBED_URL.endswith('/embeddings') else EMBED_URL.rstrip('/') + '/embeddings'
     headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
     all_vecs = []
@@ -114,13 +125,8 @@ async def search_memory(query: str, bucket: str = 'default', top_k: int = 5) -> 
 
 @mcp.tool()
 def list_buckets() -> list[dict]:
-    '''查看所有记忆抽屉名称及各自存放的原文条数。'''
-    result = []
-    for p in sorted(BASE_DIR.iterdir()):
-        if p.is_dir() and (p / 'items.json').exists():
-            items = json.loads((p / 'items.json').read_text(encoding='utf-8'))
-            result.append({'bucket': p.name, 'count': len(items)})
-    return result
+    '''查看所有记忆抽屉名称及各自存放的原文条数��'''
+    return list_all_buckets()
 
 @mcp.tool()
 def delete_memory(memory_id: str, bucket: str = 'default') -> str:
@@ -137,62 +143,122 @@ def delete_memory(memory_id: str, bucket: str = 'default') -> str:
     save_bucket(bucket, new_items, new_vecs)
     return f'已删除 {memory_id}，剩余 {len(new_items)} 条'
 
-HTML_PAGE = '''<!doctype html>
-<html lang='zh-CN'>
-<head>
-<meta charset='utf-8'>
-<title>霜霜的原文暗库</title>
-<style>
-body{font-family:sans-serif;max-width:680px;margin:40px auto;padding:0 16px;background:#f4f8f6;color:#2c3e35}
-.box{background:#fff;padding:24px;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,0.06)}
-input,textarea{width:100%;box-sizing:border-box;margin:8px 0 16px;padding:10px;border:1px solid #cbd5e1;border-radius:8px}
-button{background:#3b7a6c;color:#fff;border:none;padding:10px 20px;border-radius:8px;cursor:pointer}
-</style>
-</head>
-<body>
-<div class='box'>
-<h2>霜霜的原文暗库</h2>
-<form method='post' action='/api/import_form'>
-<label>抽屉名称 (bucket)</label>
-<input name='bucket' value='default' required>
-<label>标签备注 (可选)</label>
-<input name='tag' placeholder='例如：旧档卷一'>
-<label>批量原文（段落之间空一行自动切分）</label>
-<textarea name='text' rows='10' placeholder='把原文粘贴到这里...' required></textarea>
-<button type='submit'>原封不动存入暗库</button>
-</form>
-</div>
-</body>
-</html>'''
+HTML_PAGE = (
+    "\u003c!doctype html\u003e\u003chtml lang='zh'\u003e\u003chead\u003e\u003cmeta charset='utf-8'\u003e"
+    "\u003cmeta name='viewport' content='width=device-width,initial-scale=1'\u003e"
+    "\u003ctitle\u003e霜霜的原文暗库\u003c/title\u003e"
+    "\u003cstyle\u003e"
+    "body{font-family:system-ui,-apple-system,sans-serif;background:#f4f7f5;color:#1f2d27;max-width:760px;margin:24px auto;padding:0 16px;}"
+    ".card{background:#fff;border-radius:12px;padding:20px;margin-bottom:18px;box-shadow:0 2px 8px rgba(0,0,0,0.05);}"
+    "h1{color:#1b4d3e;margin-top:0;font-size:22px;}"
+    "h2{color:#1b4d3e;margin-top:0;font-size:17px;}"
+    "label{display:block;font-weight:600;margin:10px 0 4px;font-size:14px;}"
+    "input,textarea,select{width:100%;box-sizing:border-box;padding:9px 11px;border:1px solid #cbd5d0;border-radius:8px;font-size:14px;}"
+    "button{background:#1b4d3e;color:#fff;border:none;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer;margin-top:10px;margin-right:8px;}"
+    "button.sec{background:#4a6b5d;}button.dan{background:#b83b3b;padding:5px 10px;font-size:12px;margin-top:0;}"
+    ".item{border:1px solid #e2e8e5;border-radius:8px;padding:12px;margin-top:10px;background:#fafcfb;}"
+    ".meta{font-size:12px;color:#5c7067;display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;}"
+    ".pre{white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.5;}"
+    ".msg{margin-top:10px;font-weight:600;color:#1b4d3e;}"
+    ".pill{display:inline-block;background:#e6f0ec;color:#1b4d3e;padding:4px 10px;border-radius:99px;font-size:13px;margin:4px 6px 0 0;cursor:pointer;}"
+    "\u003c/style\u003e\u003c/head\u003e\u003cbody\u003e"
+    "\u003cdiv class='card'\u003e\u003ch1\u003e🌿 霜霜的原文暗库\u003c/h1\u003e"
+    "\u003cdiv id='bucketPills'\u003e正在盘点抽屉...\u003c/div\u003e"
+    "\u003clabel\u003e抽屉名称 (bucket)\u003c/label\u003e\u003cinput id='bucket' value='default'\u003e"
+    "\u003clabel\u003e标签备注 (可选)\u003c/label\u003e\u003cinput id='tag' placeholder='例如：旧档卷一'\u003e"
+    "\u003clabel\u003e批量原文（段落之间空一行自动切分）\u003c/label\u003e"
+    "\u003ctextarea id='text' rows='6' placeholder='把原文粘贴到这里...'\u003e\u003c/textarea\u003e"
+    "\u003cbutton onclick='doImport()'\u003e原封不动存入暗库\u003c/button\u003e"
+    "\u003cdiv id='importMsg' class='msg'\u003e\u003c/div\u003e\u003c/div\u003e"
+    "\u003cdiv class='card'\u003e\u003ch2\u003e🔍 试搜一下（检验硅基流动刻度）\u003c/h2\u003e"
+    "\u003cinput id='q' placeholder='输入一句话或关键词，测试当前抽屉能不能搜出原文...'\u003e"
+    "\u003cbutton class='sec' onclick='doSearch()'\u003e在当前抽屉里试搜\u003c/button\u003e"
+    "\u003cdiv id='searchRes'\u003e\u003c/div\u003e\u003c/div\u003e"
+    "\u003cdiv class='card'\u003e\u003ch2\u003e📖 掀开抽屉查账\u003c/h2\u003e"
+    "\u003cbutton class='sec' onclick='loadItems()'\u003e刷新查看当前抽屉\u003c/button\u003e"
+    "\u003cbutton class='sec' onclick='exportBucket()'\u003e导出当前抽屉备份\u003c/button\u003e"
+    "\u003cbutton class='dan' onclick='clearBucket()'\u003e清空当前抽屉\u003c/button\u003e"
+    "\u003cdiv id='listMsg' class='msg'\u003e\u003c/div\u003e"
+    "\u003cdiv id='itemsList'\u003e\u003c/div\u003e\u003c/div\u003e"
+    "\u003cscript\u003e"
+    "function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/\u003c/g,'&lt;').replace(/\u003e/g,'&gt;');}"
+    "async function loadBuckets(){const r=await fetch('/api/buckets');const d=await r.json();const el=document.getElementById('bucketPills');"
+    "if(!d.buckets||!d.buckets.length){el.innerHTML='当前还没有抽屉，存入第一条后自动生成';return;}"
+    "el.innerHTML='已有抽屉（点击切换）：'+d.buckets.map(b=\u003e`\u003cspan class='pill' onclick=\"selBucket('${esc(b.bucket)}')\"\u003e${esc(b.bucket)} (${b.count}条)\u003c/span\u003e`).join('');}"
+    "function selBucket(name){document.getElementById('bucket').value=name;loadItems();}"
+    "async function doImport(){const msg=document.getElementById('importMsg');msg.textContent='正在找硅基流动算刻度并入库...';"
+    "const body={bucket:document.getElementById('bucket').value,tag:document.getElementById('tag').value,text:document.getElementById('text').value};"
+    "const r=await fetch('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
+    "const d=await r.json();msg.textContent=d.message||d.error;if(d.message){document.getElementById('text').value='';loadBuckets();loadItems();}}"
+    "async function loadItems(){const b=document.getElementById('bucket').value||'default';"
+    "const r=await fetch('/api/items?bucket='+encodeURIComponent(b));const d=await r.json();"
+    "document.getElementById('listMsg').textContent=`抽屉 [${b}] 当前共 ${d.total} 条原文（展示最新 ${d.items.length} 条）`;"
+    "document.getElementById('itemsList').innerHTML=d.items.map(it=\u003e`\u003cdiv class='item'\u003e\u003cdiv class='meta'\u003e\u003cspan\u003e编号: ${it.id} | 标签: ${esc(it.tag||'无')}\u003c/span\u003e\u003cbutton class='dan' onclick=\"delItem('${it.id}')\"\u003e删除这条\u003c/button\u003e\u003c/div\u003e\u003cdiv class='pre'\u003e${esc(it.text)}\u003c/div\u003e\u003c/div\u003e`).join('');}"
+    "async function delItem(id){const b=document.getElementById('bucket').value||'default';"
+    "await fetch('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bucket:b,id:id})});loadBuckets();loadItems();}"
+    "async function clearBucket(){const b=document.getElementById('bucket').value||'default';if(!confirm('确定要清空抽屉 ['+b+'] 里的全部原文吗？'))return;"
+    "await fetch('/api/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bucket:b})});loadBuckets();loadItems();}"
+    "function exportBucket(){const b=document.getElementById('bucket').value||'default';window.open('/api/export?bucket='+encodeURIComponent(b));}"
+    "async function doSearch(){const b=document.getElementById('bucket').value||'default';const q=document.getElementById('q').value;"
+    "const el=document.getElementById('searchRes');el.innerHTML='正在检索...';"
+    "const r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bucket:b,query:q,top_k:5})});"
+    "const d=await r.json();if(d.error){el.innerHTML=esc(d.error);return;}"
+    "el.innerHTML=(d.results||[]).map(it=\u003e`\u003cdiv class='item'\u003e\u003cdiv class='meta'\u003e\u003cspan\u003e契合度: ${it.score} | 编号: ${it.id} | 标签: ${esc(it.tag||'无')}\u003c/span\u003e\u003cbutton class='dan' onclick=\"delItem('${it.id}')\"\u003e删除\u003c/button\u003e\u003c/div\u003e\u003cdiv class='pre'\u003e${esc(it.text)}\u003c/div\u003e\u003c/div\u003e`).join('')||'没有搜到结果';}"
+    "loadBuckets();loadItems();\u003c/script\u003e\u003c/body\u003e\u003c/html\u003e"
+)
 
 if hasattr(mcp, 'custom_route'):
     @mcp.custom_route('/', methods=['GET'])
     async def home(request: Request):
         return HTMLResponse(HTML_PAGE)
 
-    @mcp.custom_route('/api/import_form', methods=['POST'])
-    async def api_import_form(request: Request):
+    @mcp.custom_route('/api/buckets', methods=['GET'])
+    async def api_buckets(request: Request):
+        return JSONResponse({'buckets': list_all_buckets()})
+
+    @mcp.custom_route('/api/items', methods=['GET'])
+    async def api_items(request: Request):
+        bucket = request.query_params.get('bucket') or 'default'
+        items, _ = load_bucket(bucket)
+        rev = list(reversed(items))[:200]
+        return JSONResponse({'bucket': safe_name(bucket), 'total': len(items), 'items': rev})
+
+    @mcp.custom_route('/api/delete', methods=['POST'])
+    async def api_delete(request: Request):
+        body = await request.json()
+        bucket = body.get('bucket') or 'default'
+        mid = body.get('id') or ''
+        msg = delete_memory(mid, bucket)
+        return JSONResponse({'message': msg})
+
+    @mcp.custom_route('/api/clear', methods=['POST'])
+    async def api_clear(request: Request):
+        body = await request.json()
+        bucket = body.get('bucket') or 'default'
+        save_bucket(bucket, [], None)
+        return JSONResponse({'message': f'已清空抽屉 [{safe_name(bucket)}]'}) 
+
+    @mcp.custom_route('/api/export', methods=['GET'])
+    async def api_export(request: Request):
+        bucket = safe_name(request.query_params.get('bucket') or 'default')
+        items, _ = load_bucket(bucket)
+        content = json.dumps(items, ensure_ascii=False, indent=2)
+        headers = {'Content-Disposition': f'attachment; filename="{bucket}_backup.json"'}
+        return Response(content=content, media_type='application/json; charset=utf-8', headers=headers)
+
+    @mcp.custom_route('/api/search', methods=['POST'])
+    async def api_search(request: Request):
         try:
-            raw_body = (await request.body()).decode('utf-8')
-            form = parse_qs(raw_body)
-            bucket = (form.get('bucket', ['default'])[0] or 'default').strip()
-            tag = (form.get('tag', [''])[0] or '').strip()
-            raw = (form.get('text', [''])[0] or '').strip()
-            norm = raw.replace(chr(13) + chr(10), chr(10)).replace(chr(13), chr(10))
-            sep = chr(10) * 2
-            chunks = [c.strip() for c in norm.split(sep) if c.strip()]
-            if not chunks:
-                return HTMLResponse('<p>内容为空，<a href=/>返回重试</a></p>', status_code=400)
-            items, vecs = load_bucket(bucket)
-            now = int(time.time())
-            for ch in chunks:
-                items.append({'id': uuid.uuid4().hex[:8], 'text': ch, 'tag': tag, 'created_at': now})
-            new_vecs = await embed_texts(chunks)
-            vecs = new_vecs if vecs is None or len(vecs) == 0 else np.vstack([vecs, new_vecs])
-            save_bucket(bucket, items, vecs)
-            return HTMLResponse(f'<h3>成功存入 {len(chunks)} 段原文到抽屉 [{safe_name(bucket)}]，当前共 {len(items)} 条</h3><p><a href=/>返回继续导入</a></p>')
+            body = await request.json()
+            bucket = body.get('bucket') or 'default'
+            query = (body.get('query') or '').strip()
+            top_k = int(body.get('top_k') or 5)
+            if not query:
+                return JSONResponse({'error': '请先输入要试搜的词句'}, status_code=400)
+            res = await search_memory(query=query, bucket=bucket, top_k=top_k)
+            return JSONResponse({'results': res})
         except Exception as e:
-            return HTMLResponse(f'<h3>导入出错：{e}</h3><p><a href=/>返回重试</a></p>', status_code=500)
+            return JSONResponse({'error': str(e)}, status_code=500)
 
     @mcp.custom_route('/api/import', methods=['POST'])
     async def api_import(request: Request):
