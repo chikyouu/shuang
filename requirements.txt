@@ -1,0 +1,4 @@
+fastmcp
+uvicorn
+httpx
+numpy
