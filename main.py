@@ -30,7 +30,7 @@ RERANK_MODEL = os.getenv('RERANK_MODEL') or 'BAAI/bge-reranker-v2-m3'
 
 # 霜霜的专属腰牌花名册：把糯叽机的 characterId 映射到汉字抽屉名
 ACTOR_MAP = {
-    'd506910c-412f-48cc-acd6-b9d9f40be0f5': '行秋',
+    'd506910c': '行秋',
     'xingqiu': '行秋',
     '行秋': '行秋',
     'luoen': '洛恩',
@@ -220,7 +220,7 @@ async def smart_search(query: str, bucket: str = 'default', top_k: int = 10) -> 
 mcp = FastMCP('shuang-memory')
 
 @mcp.tool()
-async def save_memory(text: str = '', content: str = '', bucket: str = 'default', tag: str = '', _actor = None, **kwargs) -> str:
+async def save_memory(text: str = '', content: str = '', bucket: str = 'default', tag: str = '', _actor = None) -> str:
     '''原封不动存入一段对话或记忆原文到指定抽屉(bucket)。'''
     target = resolve_bucket(bucket, _actor)
     body = (text or content or '').strip()
@@ -235,7 +235,7 @@ async def save_memory(text: str = '', content: str = '', bucket: str = 'default'
     return f'已原封不动存入抽屉 [{target}]，编号 {item_id}（当前共 {len(items)} 条）'
 
 @mcp.tool()
-async def search_memory(query: str = '', question: str = '', bucket: str = 'default', top_k: int = 5, limit: int = 0, n_results: int = 0, _actor = None, **kwargs) -> list[dict]:
+async def search_memory(query: str = '', question: str = '', bucket: str = 'default', top_k: int = 5, limit: int = 0, n_results: int = 0, _actor = None) -> list[dict]:
     '''按语义向量粗筛+重排序精筛指定抽屉中最相关的原文记忆。'''
     target = resolve_bucket(bucket, _actor)
     q = (query or question or '').strip()
@@ -245,12 +245,12 @@ async def search_memory(query: str = '', question: str = '', bucket: str = 'defa
     return await smart_search(query=q, bucket=target, top_k=int(k))
 
 @mcp.tool()
-def list_buckets(**kwargs) -> list[dict]:
+def list_buckets() -> list[dict]:
     '''查看所有记忆抽屉名称及各自存放的原文条数。'''
     return list_all_buckets()
 
 @mcp.tool()
-def delete_memory(memory_id: str = '', id: str = '', bucket: str = 'default', _actor = None, **kwargs) -> str:
+def delete_memory(memory_id: str = '', id: str = '', bucket: str = 'default', _actor = None) -> str:
     '''按编号从指定抽屉删除一条记忆。'''
     target = resolve_bucket(bucket, _actor)
     mid = (memory_id or id or '').strip()
@@ -322,7 +322,11 @@ async def api_import(request: Request):
     parts = [p.strip() for p in re.split(r'\n\s*\n', raw) if p.strip()]
     if not parts:
         return JSONResponse({'error': '内容为空'}, status_code=400)
-    new_vecs = await embed_texts(parts)
+    try:
+        new_vecs = await embed_texts(parts)
+    except Exception as e:
+        logger.error('向量化失败（导入中止）：%s', e)
+        return JSONResponse({'ok': False, 'error': f'向量化失败：{e}'}, status_code=400)
     items, vecs = await ensure_vecs(bucket)
     now = int(time.time())
     for p in parts:
@@ -337,7 +341,11 @@ async def api_search(request: Request):
     top_k = int(request.query_params.get('top_k') or 10)
     if not q:
         return JSONResponse({'results': []})
-    res = await smart_search(query=q, bucket=bucket, top_k=top_k)
+    try:
+        res = await smart_search(query=q, bucket=bucket, top_k=top_k)
+    except Exception as e:
+        logger.error('检索失败：%s', e)
+        return JSONResponse({'results': [], 'error': f'检索失败：{e}'}, status_code=400)
     return JSONResponse({'results': res})
 
 async def api_list(request: Request):
